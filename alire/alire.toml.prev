@@ -1,0 +1,11 @@
+name = "simplex"
+description = "Simplex with AG contracts built in with AADL and AGREE."
+version = "0.1.0-dev"
+
+authors = ["Alexander Doyle"]
+maintainers = ["Alexander Doyle <adoyle2025@my.fit.edu>"]
+licenses = "MIT"
+website = ""
+tags = []
+
+executables = ["simplex"]

@@ -1,0 +1,17 @@
+[project]
+name = "ada-spark-simplex"
+version = "0.1.0"
+description = "Simplex with AG contracts built in with AADL and AGREE."
+readme = "README.md"
+authors = [
+    { name = "Suave101", email = "adoyle2025@my.fit.edu" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+ada-spark-simplex = "ada_spark_simplex:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
