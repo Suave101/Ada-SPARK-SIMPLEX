@@ -501,7 +501,11 @@ class TestEmitterRunnerAndGate:
         assert all(p.exists() for p in written_files)
 
     def test_proof_result_and_plane2_gate(self):
-        passed_res = CompositionalProofResult(passed=True, proved_clauses=["G-1"])
+        passed_res = CompositionalProofResult(
+            passed=True,
+            proved_clauses=["G-1"],
+            return_code=0,
+        )
         passed_res.assert_passed()  # should not raise
 
         out = run_plane2_gate(passed_res, lambda: "SPARK_GENERATED")
@@ -533,8 +537,8 @@ class TestEmitterRunnerAndGate:
         mock_run.return_value = subprocess.CompletedProcess(
             args=[str(fake_osate)],
             returncode=0,
-            stdout="G-SIMPLEX-01 ... Valid\n",
-            stderr="",
+            stdout=b"G-SIMPLEX-01 ... Valid\n",
+            stderr=b"",
         )
 
         runner = AgreeRunner(

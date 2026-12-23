@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TypeVar, Union
 
-from AADL_Objects import (
+from .AADL_Objects import (
     Binding,
     Bus,
     Component,
@@ -27,7 +27,7 @@ from AADL_Objects import (
     SchedulingProtocol,
     System,
 )
-from AGREE_Annex import AgreeContract, ClauseKind, ContractClause, Expression
+from .AGREE_Annex import AgreeContract, ClauseKind, ContractClause, Expression
 
 T = TypeVar("T")
 
@@ -223,8 +223,9 @@ class SimplexArchetype(ArchetypeTemplate):
         advanced_timing: Optional[TimingSpec] = None,
         enforce_hw_isolation: bool = True,
         traces_to: Optional[List[str]] = None,
+        id_prefix: Optional[str] = None,
     ) -> None:
-        super().__init__(name, traces_to=traces_to)
+        super().__init__(name, traces_to=traces_to, id_prefix=id_prefix)
         if not envelope_bounds:
             raise ValueError("SimplexArchetype requires at least one envelope bound.")
         for signal, (low, high) in envelope_bounds.items():
@@ -458,8 +459,9 @@ class ComMonArchetype(ArchetypeTemplate):
         dal_level: DAL = DAL.A,
         require_independent_processors: bool = True,
         traces_to: Optional[List[str]] = None,
+        id_prefix: Optional[str] = None,
     ) -> None:
-        super().__init__(name, traces_to=traces_to)
+        super().__init__(name, traces_to=traces_to, id_prefix=id_prefix)
         if max_abs_cmd <= 0:
             raise ValueError("max_abs_cmd must be > 0.")
         if max_disagreement < 0:
@@ -623,8 +625,9 @@ class TmrVoterArchetype(ArchetypeTemplate):
         dal_level: DAL = DAL.A,
         require_distinct_processors: bool = True,
         traces_to: Optional[List[str]] = None,
+        id_prefix: Optional[str] = None,
     ) -> None:
-        super().__init__(name, traces_to=traces_to)
+        super().__init__(name, traces_to=traces_to, id_prefix=id_prefix)
         if len(feeds) != 3:
             raise ValueError(f"TMR '{name}' requires exactly 3 feeds (got {len(feeds)}).")
         if len(channel_processors) != 3:

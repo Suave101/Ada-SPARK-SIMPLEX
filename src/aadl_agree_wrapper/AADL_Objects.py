@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import List, Optional, Union
 
-from AGREE_Annex import AgreeContract
+from .AGREE_Annex import AgreeContract
 
 
 class BusType(IntEnum):
