@@ -1,39 +1,48 @@
-from abc import ABC, abstractmethod
+from abc import ABC
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
-from enum import IntEnum, Enum
+from enum import Enum, IntEnum
+from typing import List, Optional, Union
 
 from AGREE_Annex import AgreeContract
+
 
 class BusType(IntEnum):
     CAN = 1
     UART = 2
-    Ethernet = 3
+    ETHERNET = 3
+    SPI = 4
+
 
 class SchedulingProtocol(IntEnum):
     # TODO: Verify this is correct
-    # Rate Monotonic Scheduling: Static-priority scheduling where tasks with shorter periods get higher priority.
+    # Rate Monotonic Scheduling: shorter periods get higher static priority.
     RMS = 1
-    # Strict time-and-space partitioning standard used in avionics so mixed-criticality software can share a processor without interfering with each other.
+    # Strict time-and-space partitioning for mixed-criticality avionics.
     ARINC653 = 2
 
+
 class DeviceType(IntEnum):
-    """Distinguishes whether the device brings physical measurements into the system or applies commands out to the physical world."""
-    # TODO: Verify this is correct
-    Sensor = 1
-    Actuator = 2
+    """Distinguishes physical inputs (Sensors) from physical outputs (Actuators)."""
+    SENSOR = 1
+    ACTUATOR = 2
+
+
+class PortDirection(Enum):
+    IN = "in"
+    OUT = "out"
+    IN_OUT = "in_out"
+
 
 class DAL(IntEnum):
     """
-    Development Assurance Levels (DO-178C / DO-254 / ARP4754A)
-    Higher integer valuyes represent higher criticality.
+    Development Assurance Levels (DO-178C / DO-254 / ARP4754A).
+    Higher integer values represent higher criticality.
     """
-    # TODO: Review the certification stuff (eg. DO-178C)
-    E = 1 # No Effect
-    D = 2 # Minor
-    C = 3 # Major
-    B = 4 # Hazardous / Severe-Major
-    A = 5 # Catastrophic
+    E = 1  # No Effect
+    D = 2  # Minor
+    C = 3  # Major
+    B = 4  # Hazardous / Severe-Major
+    A = 5  # Catastrophic
 
     @property
     def failure_condition(self) -> str:
@@ -45,7 +54,7 @@ class DAL(IntEnum):
             DAL.A: "Catastrophic",
         }
         return descriptions[self]
-    
+
     @classmethod
     def from_string(cls, value: str) -> "DAL":
         """Parse strings like 'DAL_A', 'Level A', or 'A' safely."""
@@ -53,105 +62,165 @@ class DAL(IntEnum):
         try:
             return cls[cleaned]
         except KeyError:
-            raise ValueError(f"Invalid DAL value: '{value}'. Expected A, B, C, D, or E.")
+            raise ValueError(
+                f"Invalid DAL value: '{value}'. Expected A, B, C, D, or E."
+            )
+
 
 @dataclass
 class Port:
     name: str
-    direction: str
+    direction: PortDirection
     data_type: str
+
 
 @dataclass
 class Connection:
     name: str
-    ports: List[Port]
-    # TODO: Determine directionallity logic
+    source: Port
+    destination: Port
+
+    def __post_init__(self):
+        if self.source.direction == PortDirection.IN:
+            raise ValueError(
+                f"Connection '{self.name}': source port '{self.source.name}' cannot be IN."
+            )
+        if self.destination.direction == PortDirection.OUT:
+            raise ValueError(
+                f"Connection '{self.name}': destination port '{self.destination.name}' cannot be OUT."
+            )
+        if self.source.data_type != self.destination.data_type:
+            raise TypeError(
+                f"Connection '{self.name}': type mismatch "
+                f"({self.source.data_type} -> {self.destination.data_type})."
+            )
+
 
 @dataclass
 class Bus:
     name: str
     bus_type: BusType
-    ports: List[Port]
+    ports: List[Port] = field(default_factory=list)
 
-@dataclass
-class Binding:
-    # TODO: Make binding class
-    def __post_init__(self):
-        raise NotImplementedError("TODO: Make binding class")
 
 class Component(ABC):
     """Abstract base class representing a generic AADL component."""
-    def __init__(self,
-                 name: str,
-                 dal_level: DAL,
-                 is_verified: bool,
-                 ports: Optional[List[Port]],
-                 contracts: Optional[List[AgreeContract]]
-                 ):
+
+    def __init__(
+        self,
+        name: str,
+        dal_level: DAL,
+        is_verified: bool,
+        ports: Optional[List[Port]] = None,
+        contracts: Optional[List[AgreeContract]] = None,
+    ):
         self.name = name
         self.dal_level = dal_level
         self.is_verified = is_verified
-        self.ports = ports
-        self.contract = contracts
-        
-class Processor(Component, ABC):
-    """Represents a physical compute unit and defines the hardware boundary for isolation and execution."""
-    def __init__(self,
-                 name: str,
-                 dal_level: DAL,
-                 is_verified: bool,
-                 ports: Optional[List[Port]],
-                 contracts: Optional[List[AgreeContract]],
-                 clock_mhz: int,
-                 scheduling_protocol: SchedulingProtocol,
-                 has_actuators: bool):
+        self.ports: List[Port] = ports if ports is not None else []
+        self.contracts: List[AgreeContract] = contracts if contracts is not None else []
+
+
+class Processor(Component):
+    """Represents a physical compute unit and hardware isolation boundary."""
+
+    def __init__(
+        self,
+        name: str,
+        dal_level: DAL,
+        is_verified: bool,
+        clock_mhz: float,
+        scheduling_protocol: SchedulingProtocol,
+        owns_actuators: bool,
+        ports: Optional[List[Port]] = None,
+        contracts: Optional[List[AgreeContract]] = None,
+    ):
         super().__init__(name, dal_level, is_verified, ports, contracts)
         self.clock_mhz = clock_mhz
-        self.has_actuators = has_actuators
         self.scheduling_protocol = scheduling_protocol
+        self.owns_actuators = owns_actuators
 
-class Process(Component, ABC):
-    def __init__(self,
-                 name: str,
-                 dal_level: DAL,
-                 is_verified: bool,
-                 ports: Optional[List[Port]],
-                 contracts: Optional[List[AgreeContract]],
-                 period_ms: int,
-                 deadline_ms: int,
-                 wcet_ms: int,
-                 bound_processor: Processor):
+
+class Process(Component):
+    """Schedulable software unit (Process / Thread)."""
+
+    def __init__(
+        self,
+        name: str,
+        dal_level: DAL,
+        is_verified: bool,
+        period_ms: float,
+        deadline_ms: float,
+        wcet_ms: float,
+        bound_processor: Optional[Processor] = None,
+        ports: Optional[List[Port]] = None,
+        contracts: Optional[List[AgreeContract]] = None,
+    ):
+        if not (0 < wcet_ms <= deadline_ms <= period_ms):
+            raise ValueError(
+                f"Process '{name}' has invalid timing: "
+                f"expected 0 < wcet ({wcet_ms}) <= deadline ({deadline_ms}) <= period ({period_ms})."
+            )
         super().__init__(name, dal_level, is_verified, ports, contracts)
         self.period_ms = period_ms
         self.deadline_ms = deadline_ms
         self.wcet_ms = wcet_ms
         self.bound_processor = bound_processor
 
-class Device(Component, ABC):
-    def __init__(self,
-                 name: str,
-                 dal_level: DAL,
-                 is_verified: bool,
-                 ports: Optional[List[Port]],
-                 contracts: Optional[List[AgreeContract]],
-                 device_type: DeviceType,
-                 rate_hz: int,
-                 trusted: bool
-                 ):
+
+class Device(Component):
+    """Physical hardware endpoint (Sensor or Actuator)."""
+
+    def __init__(
+        self,
+        name: str,
+        dal_level: DAL,
+        is_verified: bool,
+        device_type: DeviceType,
+        rate_hz: float,
+        trusted: bool,
+        ports: Optional[List[Port]] = None,
+        contracts: Optional[List[AgreeContract]] = None,
+    ):
         super().__init__(name, dal_level, is_verified, ports, contracts)
         self.device_type = device_type
         self.rate_hz = rate_hz
         self.trusted = trusted
 
-class System(Component, ABC):
-    def __init__(self,
-                 name: str,
-                 dal_level: DAL,
-                 is_verified: bool,
-                 ports: Optional[List[Port]],
-                 contracts: Optional[List[AgreeContract]],
-                 subcomponents: Optional[List[Component]],
-                 connections: Optional[List[Connection]],
-                 buses: Optional[List[Bus]],
-                 bindings: Optional[List[Binding]]):
+
+@dataclass
+class Binding:
+    """Maps a logical element (Process or Connection) to physical hardware (Processor or Bus)."""
+    source: Union[Process, Connection]
+    target: Union[Processor, Bus]
+
+    def __post_init__(self):
+        valid_sw_to_hw = isinstance(self.source, Process) and isinstance(self.target, Processor)
+        valid_conn_to_bus = isinstance(self.source, Connection) and isinstance(self.target, Bus)
+        if not (valid_sw_to_hw or valid_conn_to_bus):
+            raise TypeError(
+                f"Invalid binding: cannot bind {type(self.source).__name__} "
+                f"to {type(self.target).__name__}."
+            )
+
+
+class System(Component):
+    """Top-level container where subcomponents, wiring, and AGREE proofs live."""
+
+    def __init__(
+        self,
+        name: str,
+        dal_level: DAL,
+        is_verified: bool,
+        ports: Optional[List[Port]] = None,
+        contracts: Optional[List[AgreeContract]] = None,
+        subcomponents: Optional[List[Component]] = None,
+        connections: Optional[List[Connection]] = None,
+        buses: Optional[List[Bus]] = None,
+        bindings: Optional[List[Binding]] = None,
+    ):
         super().__init__(name, dal_level, is_verified, ports, contracts)
+        self.subcomponents: List[Component] = subcomponents if subcomponents is not None else []
+        self.connections: List[Connection] = connections if connections is not None else []
+        self.buses: List[Bus] = buses if buses is not None else []
+        self.bindings: List[Binding] = bindings if bindings is not None else []
