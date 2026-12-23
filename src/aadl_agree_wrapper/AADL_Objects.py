@@ -105,7 +105,12 @@ class Bus:
 
 class Component(ABC):
     """Abstract base class representing a generic AADL component."""
-
+    
+    def __new__(cls, *args, **kwargs):
+        if cls is Component:
+            raise TypeError("Cannot instantiate abstract class Component directly.")
+        return super().__new__(cls)
+    
     def __init__(
         self,
         name: str,
