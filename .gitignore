@@ -65,6 +65,7 @@ htmlcov/
 
 # Environment variables
 .env
+.openclaw
 
 # ==========================================
 # OS & IDE
