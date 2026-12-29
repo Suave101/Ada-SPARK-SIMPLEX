@@ -1208,37 +1208,112 @@ CommandBuilder = Callable[[Path, List[Path], str], List[str]]
 OutputParser = Callable[[str], Tuple[List[str], List[str], List[Dict[str, Any]]]]
 
 
+_PASS_STATUSES = {"PASS", "PASSED", "PROVED", "PROVEN", "VALID"}
+_FAIL_STATUSES = {
+    "FAIL", "FAILED", "FAILURE", "INVALID", "FALSIFIED", "VIOLATED", "UNKNOWN", "TIMEOUT",
+    "ERROR", "INCONSISTENT", "UNPROVED", "UNPROVEN", "CANCELED", "CANCELLED", "ABORTED",
+}
+_LOG_LEVELS = {"INFO", "DEBUG", "TRACE", "WARN", "WARNING"}
+_OK_JSON_STATUSES = _PASS_STATUSES | {"OK", "SUCCESS", "COMPLETE", "COMPLETED"}
+
+_CLAUSE_ID = r"[A-Za-z][A-Za-z0-9_.\-]*"
+_BRACKET_RESULT_RE = re.compile(
+    r"^\s*\[(?P<status>[^\]]+)\]\s*(?:(?:assume|guarantee|lemma)\s+)?\"?(?P<id>" + _CLAUSE_ID + r")",
+    re.IGNORECASE,
+)
+_SUFFIX_RESULT_RE = re.compile(
+    r"^\s*(?P<kind>(?:assume|guarantee|lemma)\s+)?"
+    r"(?:\"(?P<qid>" + _CLAUSE_ID + r")(?:\s*:[^\"]*)?\"\s*[:\-.]*|(?P<id>" + _CLAUSE_ID + r"?)\s*(?::|\s-+|\.{2,}))"
+    r"\s*(?P<rest>.*?)\s*$",
+    re.IGNORECASE,
+)
+# A pass must be the last word on the line, optionally followed by a duration.
+_PASS_REST_RE = re.compile(
+    r"^(?:.*(?::|\s-+|\.{2,})\s*)?(?:PASS(?:ED)?|PROVED|PROVEN|VALID)"
+    r"\s*(?:[(\[]\s*[0-9.]+\s*m?s(?:ec(?:onds)?)?\s*[)\]])?$",
+    re.IGNORECASE,
+)
+
+
+def _classify_result_line(line: str) -> Optional[Tuple[str, bool]]:
+    """
+    Return (clause_id, proved) for a verification result line, or None for other text.
+    A result with a status that is not a recognised pass counts as a failure.
+    """
+    match = _BRACKET_RESULT_RE.match(line)
+    if match:
+        status = match.group("status").strip().upper()
+        if status in _LOG_LEVELS:
+            return None
+        return match.group("id"), status in _PASS_STATUSES
+
+    match = _SUFFIX_RESULT_RE.match(line)
+    if not match:
+        return None
+    clause_id = match.group("qid") or match.group("id")
+    rest = match.group("rest")
+    first_word = re.match(r"[A-Za-z]*", rest).group(0).upper()
+
+    if clause_id.upper() in {"ERROR", "FATAL"}:
+        # "ERROR: could not load model" is a tool failure; "Error: 0" is a counter.
+        return None if rest in {"", "0"} else (clause_id, False)
+    if first_word in _FAIL_STATUSES:
+        return clause_id, False
+    if _PASS_REST_RE.match(rest):
+        return clause_id, True
+    if any(rest.upper().endswith(status) for status in _FAIL_STATUSES):
+        return clause_id, False
+    # Lines that clearly name a clause must carry a status we understand.
+    if match.group("kind") or match.group("qid") or re.match(r"[AGL]-", clause_id):
+        return clause_id, False
+    return None
+
+
+def _parse_json_results(
+    stripped: str,
+) -> Tuple[List[str], List[str], List[Dict[str, Any]]]:
+    """Parse structured results; malformed or negative reports always yield a failure."""
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return [], ["malformed-json"], []
+
+    failed: Set[str] = set()
+    lists: Dict[str, List[Any]] = {}
+    for key in ("proved_clauses", "failed_clauses", "counterexamples"):
+        value = payload.get(key, [])
+        item_type = dict if key == "counterexamples" else str
+        if not isinstance(value, list) or not all(isinstance(v, item_type) for v in value):
+            failed.add(f"malformed-json:{key}")
+            value = []
+        lists[key] = value
+
+    for key in ("passed", "success"):
+        if key in payload and payload[key] is not True:
+            failed.add(f"json:{key}")
+    if "status" in payload and str(payload["status"]).strip().upper() not in _OK_JSON_STATUSES:
+        failed.add("json:status")
+    if payload.get("error"):
+        failed.add("json:error")
+
+    failed.update(lists["failed_clauses"])
+    proved = set(lists["proved_clauses"]) - failed
+    return sorted(proved), sorted(failed), lists["counterexamples"]
+
+
 def default_agree_output_parser(
     stdout: str,
 ) -> Tuple[List[str], List[str], List[Dict[str, Any]]]:
     """
     Parse AGREE verification results and counterexample traces.
     Supports either structured JSON output or common line-oriented text logs.
+
+    Fail-closed: a result line whose status is not a recognised pass is reported as failed.
     """
     stripped = stdout.strip()
     if stripped.startswith("{"):
-        try:
-            payload = json.loads(stripped)
-            proved = sorted(set(payload.get("proved_clauses", [])))
-            failed = sorted(set(payload.get("failed_clauses", [])))
-            counterexamples = list(payload.get("counterexamples", []))
-            proved = [c for c in proved if c not in failed]
-            return proved, failed, counterexamples
-        except json.JSONDecodeError:
-            pass
+        return _parse_json_results(stripped)
 
-    pass_tokens = {"PASS", "PASSED", "PROVED", "VALID"}
-    fail_tokens = {"FAIL", "FAILED", "INVALID", "FALSIFIED", "UNKNOWN", "TIMEOUT"}
-
-    bracket_re = re.compile(
-        r"^\s*\[(?P<status>PASS|PASSED|PROVED|VALID|FAIL|FAILED|INVALID|FALSIFIED|UNKNOWN|TIMEOUT)\]\s*"
-        r"(?:(?:assume|guarantee|lemma)\s+)?\"?(?P<id>[A-Za-z][A-Za-z0-9_.\-]*)"
-    )
-    suffix_re = re.compile(
-        r"^\s*(?:(?:assume|guarantee|lemma)\s+)?\"?(?P<id>[A-Za-z][A-Za-z0-9_.\-]*)"
-        r"(?:\s*:[^\"\\]*)?\"?\s*[:\-]+\s*"
-        r"(?P<status>PASS(?:ED)?|PROVED|VALID|FAIL(?:ED)?|INVALID|FALSIFIED|UNKNOWN|TIMEOUT)\s*$"
-    )
     cex_header_re = re.compile(
         r"^\s*Counterexample(?:\s+for\s+\"?(?P<id>[A-Za-z0-9_.\-]+)\"?)?\s*:?\s*$",
         re.IGNORECASE,
@@ -1297,17 +1372,14 @@ def default_agree_output_parser(
                 flush_cex()
                 continue
 
-        match = bracket_re.match(line) or suffix_re.match(line)
-        if match:
+        result = _classify_result_line(line)
+        if result is not None:
             flush_cex()
-            clause_id = match.group("id").strip()
-            status = match.group("status").upper()
-            if clause_id.lower() in _IGNORED_ID_WORDS:
-                continue
-            if status in pass_tokens:
-                proved_set.add(clause_id)
-            elif status in fail_tokens:
+            clause_id, proved = result
+            if not proved:
                 failed_set.add(clause_id)
+            elif clause_id.lower() not in _IGNORED_ID_WORDS:
+                proved_set.add(clause_id)
 
     flush_cex()
 
