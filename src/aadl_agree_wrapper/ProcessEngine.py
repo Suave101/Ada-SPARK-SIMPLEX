@@ -69,27 +69,102 @@ def _escape_agree_string(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ").strip()
 
 
-def _render_expression(expr: Expression) -> str:
-    """Deterministically render a raw AGREE string or structured IR predicate dict."""
-    if isinstance(expr, str):
-        return " ".join(expr.strip().split())
+# Operator name -> (AGREE operator, minimum operands, maximum operands or None).
+_INFIX_OPERATORS: Dict[str, Tuple[str, int, Optional[int]]] = {
+    "and": ("and", 2, None),
+    "or": ("or", 2, None),
+    "+": ("+", 2, None),
+    "add": ("+", 2, None),
+    "-": ("-", 2, None),
+    "sub": ("-", 2, None),
+    "*": ("*", 2, None),
+    "mul": ("*", 2, None),
+    "/": ("/", 2, 2),
+    "div": ("div", 2, 2),
+    "mod": ("mod", 2, 2),
+    "=": ("=", 2, 2),
+    "==": ("=", 2, 2),
+    "eq": ("=", 2, 2),
+    "<>": ("<>", 2, 2),
+    "!=": ("<>", 2, 2),
+    "ne": ("<>", 2, 2),
+    "neq": ("<>", 2, 2),
+    "<": ("<", 2, 2),
+    "lt": ("<", 2, 2),
+    "<=": ("<=", 2, 2),
+    "le": ("<=", 2, 2),
+    "lte": ("<=", 2, 2),
+    ">": (">", 2, 2),
+    "gt": (">", 2, 2),
+    ">=": (">=", 2, 2),
+    "ge": (">=", 2, 2),
+    "gte": (">=", 2, 2),
+    "=>": ("=>", 2, 2),
+    "implies": ("=>", 2, 2),
+    "<=>": ("<=>", 2, 2),
+    "iff": ("<=>", 2, 2),
+    "->": ("->", 2, 2),
+}
+# Operator name -> (number of operands, format string).
+_PREFIX_OPERATORS: Dict[str, Tuple[int, str]] = {
+    "not": (1, "(not {0})"),
+    "-": (1, "(-{0})"),
+    "neg": (1, "(-{0})"),
+    "abs": (1, "abs({0})"),
+    "pre": (1, "pre({0})"),
+    "prev": (2, "prev({0}, {1})"),
+    "if": (3, "(if {0} then {1} else {2})"),
+    "ite": (3, "(if {0} then {1} else {2})"),
+}
+_VARIABLE_RE = re.compile(r"(?:[A-Za-z]\w*::)*[A-Za-z]\w*(?:\.[A-Za-z]\w*)*")
+_COMMENT_RE = re.compile(r'("(?:[^"\\]|\\.)*")|--[^\n]*')
 
-    if "op" in expr and "args" in expr and isinstance(expr["args"], list):
-        op = str(expr["op"]).strip()
-        rendered_args = [_render_expression(arg) if isinstance(arg, (str, dict)) else _format_scalar(arg)[1] for arg in expr["args"]]
-        if op.lower() == "not" and len(rendered_args) == 1:
-            return f"(not {rendered_args[0]})"
-        if op.lower() == "abs" and len(rendered_args) == 1:
-            return f"abs({rendered_args[0]})"
-        if op.lower() == "if" and len(rendered_args) == 3:
-            return f"(if {rendered_args[0]} then {rendered_args[1]} else {rendered_args[2]})"
-        return "(" + f" {op} ".join(rendered_args) + ")"
+
+def _render_operand(arg: Any) -> str:
+    if isinstance(arg, (str, dict)):
+        text = _render_expression(arg)
+        # Raw text may contain operators of its own, so keep it grouped.
+        if isinstance(arg, str) and not re.fullmatch(r"[\w.:]+|\(\w+\)", text):
+            return f"({text})"
+        return text
+    literal = _format_scalar(arg)[1]
+    return f"({literal})" if literal.startswith("-") else literal
+
+
+def _render_expression(expr: Expression) -> str:
+    """
+    Deterministically render a raw AGREE string or structured IR predicate dict.
+    Unknown operators and dict shapes raise ValueError rather than change meaning.
+    """
+    if isinstance(expr, str):
+        # Drop comments before joining lines, or they would swallow what follows.
+        text = " ".join(_COMMENT_RE.sub(lambda m: m.group(1) or " ", expr).split())
+        if not text:
+            raise ValueError("AGREE expression is empty once comments are removed.")
+        return text
+
+    if "op" in expr:
+        op = str(expr["op"]).strip().lower()
+        args = expr.get("args")
+        if not isinstance(args, list):
+            raise ValueError(f"AGREE operator '{op}' needs a list of 'args'.")
+        if op in _PREFIX_OPERATORS and len(args) == _PREFIX_OPERATORS[op][0]:
+            return _PREFIX_OPERATORS[op][1].format(*(_render_operand(a) for a in args))
+        if op in _INFIX_OPERATORS:
+            symbol, low, high = _INFIX_OPERATORS[op]
+            if len(args) >= low and (high is None or len(args) <= high):
+                return "(" + f" {symbol} ".join(_render_operand(a) for a in args) + ")"
+        if op in _PREFIX_OPERATORS or op in _INFIX_OPERATORS:
+            raise ValueError(f"AGREE operator '{op}' does not accept {len(args)} operand(s).")
+        raise ValueError(f"Unsupported AGREE operator '{expr['op']}'.")
 
     if "var" in expr:
-        return str(expr["var"]).strip()
+        name = str(expr["var"]).strip()
+        if not _VARIABLE_RE.fullmatch(name):
+            raise ValueError(f"Invalid AGREE variable reference '{name}'.")
+        return name
 
-    # Fallback: deterministic canonical representation for unrecognized AST dicts.
-    return json.dumps(expr, sort_keys=True, separators=(",", ":"))
+    raise ValueError(f"Unsupported AGREE expression: {expr!r}")
 
 
 def _sha256_bytes(data: bytes) -> str:
