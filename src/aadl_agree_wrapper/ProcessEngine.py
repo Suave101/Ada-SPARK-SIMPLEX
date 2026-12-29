@@ -365,6 +365,16 @@ class SimplexArchetype(ArchetypeTemplate):
                     expression="(abs(adv_cmd_in) > COMMAND_DELTA_MAX) => (cmd_out = safe_cmd_in)",
                     traces_to=list(self.traces_to),
                 ),
+                ContractClause(
+                    clause_id=f"G-{self.id_prefix}-GK-03",
+                    kind=ClauseKind.GUARANTEE,
+                    description="Pass the advanced command through when it is accepted.",
+                    expression=(
+                        f"(({in_envelope_expr}) and abs(adv_cmd_in) <= COMMAND_DELTA_MAX)"
+                        " => (cmd_out = adv_cmd_in)"
+                    ),
+                    traces_to=list(self.traces_to),
+                ),
             ],
             lemmas=[
                 ContractClause(
@@ -545,6 +555,13 @@ class ComMonArchetype(ArchetypeTemplate):
                     kind=ClauseKind.GUARANTEE,
                     description="Pass zero safe command whenever fault flag is asserted.",
                     expression="fault_flag_out => (cmd_out = 0.0)",
+                    traces_to=list(self.traces_to),
+                ),
+                ContractClause(
+                    clause_id=f"G-{self.id_prefix}-MON-03",
+                    kind=ClauseKind.GUARANTEE,
+                    description="Pass the command through unchanged when no fault is asserted.",
+                    expression="(not fault_flag_out) => (cmd_out = cmd_in)",
                     traces_to=list(self.traces_to),
                 ),
             ],
@@ -743,7 +760,7 @@ class TmrVoterArchetype(ArchetypeTemplate):
                 ContractClause(
                     clause_id=f"G-{self.id_prefix}-VOTER-01",
                     kind=ClauseKind.GUARANTEE,
-                    description="Voted output lies between the minimum and maximum agreeing inputs.",
+                    description="Voted output equals one of the three channel inputs.",
                     expression=(
                         "(voted_out = ch1_in or voted_out = ch2_in or voted_out = ch3_in)"
                     ),
@@ -757,6 +774,17 @@ class TmrVoterArchetype(ArchetypeTemplate):
                         "(abs(ch1_in - ch2_in) > MAX_SKEW or "
                         "abs(ch1_in - ch3_in) > MAX_SKEW or "
                         "abs(ch2_in - ch3_in) > MAX_SKEW) => disagreement_fault_out"
+                    ),
+                    traces_to=list(self.traces_to),
+                ),
+                ContractClause(
+                    clause_id=f"G-{self.id_prefix}-VOTER-03",
+                    kind=ClauseKind.GUARANTEE,
+                    description="Voted output is the median: it lies between every pair of channels.",
+                    expression=" and ".join(
+                        f"((ch{a}_in <= voted_out and voted_out <= ch{b}_in) or "
+                        f"(ch{b}_in <= voted_out and voted_out <= ch{a}_in))"
+                        for a, b in ((1, 2), (1, 3), (2, 3))
                     ),
                     traces_to=list(self.traces_to),
                 ),
