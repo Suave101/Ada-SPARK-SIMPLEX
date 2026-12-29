@@ -22,8 +22,8 @@ begin
    exception
       when Constraint_Error =>
          Put_Line (Standard_Error,
-                   "Error: current state must be an integer in" &
-                   Integer'Image (Safe_Min) & " .." &
+                   "Error: current state must be an integer from " &
+                   Integer'Image (Safe_Min) & " to" &
                    Integer'Image (Safe_Max));
          Set_Exit_Status (Failure);
          return;
