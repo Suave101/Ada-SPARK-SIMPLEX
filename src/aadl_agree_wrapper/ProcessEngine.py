@@ -1147,6 +1147,7 @@ class VerificationGateError(RuntimeError):
         summary = (
             f"Plane 2 hard gate blocked execution: "
             f"failed_clauses={result.failed_clauses}, "
+            f"missing_clauses={result.missing_clauses}, "
             f"counterexamples={len(result.counterexamples)}, "
             f"error={result.error_message!r}"
         )
@@ -1167,9 +1168,19 @@ class CompositionalProofResult:
     command: Tuple[str, ...] = ()
     expected_clauses: List[str] = field(default_factory=list)
     error_message: Optional[str] = None
+    # Clauses the proof relies on but did not establish; reported for human review.
+    open_assumptions: List[str] = field(default_factory=list)
+    require_clause_coverage: bool = True
+
+    @property
+    def missing_clauses(self) -> List[str]:
+        """Expected clauses that were not reported as proved."""
+        return sorted(set(self.expected_clauses) - set(self.proved_clauses))
 
     def assert_passed(self) -> None:
         """Enforce the Plane 2 hard gate; fail closed if any anomaly exists."""
+        if self.passed and self.require_clause_coverage and self.missing_clauses:
+            raise VerificationGateError(self)
         if (
             not self.passed
             or self.failed_clauses
@@ -1191,6 +1202,9 @@ class CompositionalProofResult:
             "command": list(self.command),
             "expected_clauses": list(self.expected_clauses),
             "error_message": self.error_message,
+            "missing_clauses": self.missing_clauses,
+            "open_assumptions": list(self.open_assumptions),
+            "require_clause_coverage": self.require_clause_coverage,
         }
 
 
@@ -1436,11 +1450,32 @@ class AgreeRunner:
         walk(system, is_root=True)
         return sorted(ids)
 
+    def _collect_open_assumptions(self, system: System) -> List[str]:
+        """
+        Collect clauses the proof takes on trust: guarantees and lemmas of unverified
+        subcomponents, and assumptions the root System makes about its environment.
+        """
+        ids: Set[str] = {c.clause_id for k in system.contracts for c in k.assumptions}
+        visited: Set[int] = {id(system)}
+        pending: List[Component] = list(system.subcomponents)
+        while pending:
+            comp = pending.pop()
+            if id(comp) in visited:
+                continue
+            visited.add(id(comp))
+            if not comp.is_verified:
+                for contract in comp.contracts:
+                    ids.update(c.clause_id for c in (*contract.guarantees, *contract.lemmas))
+            if isinstance(comp, System):
+                pending.extend(comp.subcomponents)
+        return sorted(ids)
+
     def verify_files(
         self,
         aadl_files: List[Union[str, Path]],
         target_impl: str,
         expected_clauses: Optional[List[str]] = None,
+        open_assumptions: Optional[List[str]] = None,
     ) -> CompositionalProofResult:
         """Hash inputs, execute OSATE/AGREE in isolation, and return CompositionalProofResult."""
         sorted_sources = sorted((Path(p).resolve() for p in aadl_files), key=lambda p: p.name)
@@ -1520,7 +1555,12 @@ class AgreeRunner:
             if error_msg is None and return_code != 0:
                 error_msg = f"OSATE/AGREE exited with non-zero status {return_code}."
 
-            if error_msg is None and self.require_clause_coverage and expected:
+            if error_msg is None and self.require_clause_coverage and not expected:
+                error_msg = (
+                    "No expected clauses supplied, so proof coverage cannot be checked (fail-closed)."
+                )
+
+            if error_msg is None and self.require_clause_coverage:
                 missing = sorted(set(expected) - set(proved))
                 if missing:
                     error_msg = f"Expected clauses not proved: {missing}"
@@ -1548,6 +1588,8 @@ class AgreeRunner:
                 command=tuple(cmd),
                 expected_clauses=expected,
                 error_message=error_msg,
+                open_assumptions=sorted(set(open_assumptions or [])),
+                require_clause_coverage=self.require_clause_coverage,
             )
 
     def verify_system(
@@ -1559,12 +1601,23 @@ class AgreeRunner:
         """Emit deterministic .aadl file(s) from a System and run the AGREE proof gate."""
         active_emitter = emitter or AadlEmitter()
         expected = self._collect_expected_clauses(system)
+        open_ids = self._collect_open_assumptions(system)
         target_impl = f"{_sanitize_ident(system.name)}_Pkg::{_sanitize_ident(system.name)}_Sys.impl"
 
         if output_dir is not None:
             aadl_paths = active_emitter.emit_files(system, output_dir)
-            return self.verify_files(aadl_paths, target_impl=target_impl, expected_clauses=expected)
+            return self.verify_files(
+                aadl_paths,
+                target_impl=target_impl,
+                expected_clauses=expected,
+                open_assumptions=open_ids,
+            )
 
         with tempfile.TemporaryDirectory(prefix="aadl_emit_") as emit_tmp:
             aadl_paths = active_emitter.emit_files(system, emit_tmp)
-            return self.verify_files(aadl_paths, target_impl=target_impl, expected_clauses=expected)
+            return self.verify_files(
+                aadl_paths,
+                target_impl=target_impl,
+                expected_clauses=expected,
+                open_assumptions=open_ids,
+            )
