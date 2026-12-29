@@ -9,6 +9,7 @@ import tempfile
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TypeVar, Union
 
@@ -90,6 +91,32 @@ def _render_expression(expr: Expression) -> str:
 
     # Fallback: deterministic canonical representation for unrecognized AST dicts.
     return json.dumps(expr, sort_keys=True, separators=(",", ":"))
+
+
+_TIME_UNITS_PER_MS = (("ms", 1), ("us", 10**3), ("ns", 10**6), ("ps", 10**9))
+
+# Common shorthand -> classifier in the OSATE Base_Types package.
+_BASE_TYPE_ALIASES = {
+    "bool": "Boolean", "boolean": "Boolean",
+    "int": "Integer", "integer": "Integer",
+    "float": "Float", "real": "Float", "double": "Float_64",
+    "float32": "Float_32", "float_32": "Float_32",
+    "float64": "Float_64", "float_64": "Float_64",
+    **{f"int{n}": f"Integer_{n}" for n in (8, 16, 32, 64)},
+    **{f"integer_{n}": f"Integer_{n}" for n in (8, 16, 32, 64)},
+    **{f"uint{n}": f"Unsigned_{n}" for n in (8, 16, 32, 64)},
+    **{f"unsigned_{n}": f"Unsigned_{n}" for n in (8, 16, 32, 64)},
+}
+
+
+def _format_time(value_ms: float) -> str:
+    """Render milliseconds as an AADL Time, which only accepts whole numbers of a unit."""
+    exact = Decimal(str(value_ms))
+    for unit, per_ms in _TIME_UNITS_PER_MS:
+        scaled = exact * per_ms
+        if scaled == scaled.to_integral_value():
+            return f"{int(scaled)} {unit}"
+    raise ValueError(f"Time {value_ms} ms is finer than AADL's 1 ps resolution.")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -832,13 +859,15 @@ class AadlEmitter:
         port_owner_map = self._index_ports(system)
         self._check_case_insensitive_collisions(system)
 
+        self._data_types, imports = self._resolve_data_types(system)
         lines: List[str] = [
             f"-- Deterministic AADL model generated for {system.name}",
             f"package {pkg_name}",
             "public",
-            "  with Base_Types;",
+            f"  with {', '.join(imports)};",
             "",
         ]
+        self._emit_library(system, lines)
 
         # Emit declarations for all non-root components in canonical order.
         emitted_ids: Set[int] = set()
@@ -849,6 +878,98 @@ class AadlEmitter:
 
         lines.extend([f"end {pkg_name};", ""])
         return "\n".join(lines)
+
+    @staticmethod
+    def _walk(root: Component) -> List[Component]:
+        """Return the root and every nested component once, in declaration order."""
+        found: List[Component] = []
+        visited: Set[int] = set()
+
+        def visit(comp: Component) -> None:
+            if id(comp) in visited:
+                return
+            visited.add(id(comp))
+            found.append(comp)
+            if isinstance(comp, System):
+                for sub in comp.subcomponents:
+                    visit(sub)
+
+        visit(root)
+        return found
+
+    def _resolve_data_types(self, system: System) -> Tuple[Dict[str, str], List[str]]:
+        """
+        Map each port data type to a classifier that resolves in the emitted package.
+        Unqualified names that are not base types are declared locally by _emit_library:
+        as a record when contracts read fields of the port, otherwise as a real number.
+        """
+        self._record_fields: Dict[str, Set[str]] = {}
+        names: Set[str] = set()
+        for comp in self._walk(system):
+            text = " ".join(
+                _render_expression(c.expression) for k in comp.contracts for c in k.all_clauses
+            )
+            for port in comp.ports:
+                names.add(port.data_type)
+                pattern = rf"(?<![\w.]){re.escape(_sanitize_ident(port.name))}\.([A-Za-z]\w*)"
+                fields = set(re.findall(pattern, text))
+                if fields:
+                    self._record_fields.setdefault(port.data_type, set()).update(fields)
+            if isinstance(comp, System):
+                names.update(p.data_type for bus in comp.buses for p in bus.ports)
+
+        resolved: Dict[str, str] = {}
+        imports = {"Base_Types"}
+        self._local_types: Dict[str, str] = {}
+        for name in sorted(names):
+            if "::" in name:
+                resolved[name] = name
+                imports.add(name.rsplit("::", 1)[0])
+                continue
+            base = _BASE_TYPE_ALIASES.get(name.strip().lower())
+            if base is not None:
+                if name in self._record_fields:
+                    raise ValueError(f"Contracts read fields of '{name}', which is not a record.")
+                resolved[name] = f"Base_Types::{base}"
+                continue
+            ident = _sanitize_ident(name)
+            clash = next((n for n, i in self._local_types.items() if i.lower() == ident.lower()), None)
+            if clash is not None:
+                raise ValueError(f"Data types '{clash}' and '{name}' share one AADL identifier.")
+            self._local_types[name] = ident
+            resolved[name] = f"{ident}.impl" if name in self._record_fields else ident
+        return resolved, sorted(imports)
+
+    def _emit_library(self, system: System, lines: List[str]) -> None:
+        """Declare the data types and AGREE functions that the model refers to."""
+        for name, ident in sorted(self._local_types.items()):
+            fields = sorted(self._record_fields.get(name, ()))
+            if not fields:
+                lines.extend(
+                    [f"  data {ident} extends Base_Types::Float_64", f"  end {ident};", ""]
+                )
+                continue
+            lines.extend([f"  data {ident}", f"  end {ident};", ""])
+            lines.extend([f"  data implementation {ident}.impl", "    subcomponents"])
+            lines.extend(f"      {f}: data Base_Types::Float_64;" for f in fields)
+            lines.extend([f"  end {ident}.impl;", ""])
+
+        uses_abs = any(
+            re.search(r"(?<![\w.:])abs\s*\(", _render_expression(clause.expression))
+            for comp in self._walk(system)
+            for contract in comp.contracts
+            for clause in contract.all_clauses
+        )
+        if uses_abs:
+            # AGREE has no built-in abs.
+            lines.extend(
+                [
+                    "  annex agree {**",
+                    "    fun abs(x : real) : real = if x < 0.0 then -x else x;",
+                    "  **};",
+                    "",
+                ]
+            )
 
     def emit_files(self, system: System, output_dir: Union[str, Path]) -> List[Path]:
         """Write deterministic UTF-8 LF .aadl file(s) and return their sorted paths."""
@@ -948,7 +1069,7 @@ class AadlEmitter:
                 PortDirection.IN_OUT: "in out",
             }
             aadl_dir = direction_map[p.direction]
-            lines.append(f"{indent}  {_sanitize_ident(p.name)}: {aadl_dir} data port {p.data_type};")
+            lines.append(f"{indent}  {_sanitize_ident(p.name)}: {aadl_dir} data port {self._data_types[p.data_type]};")
 
     def _emit_agree_annex(self, comp: Component, lines: List[str], indent: str = "    ") -> None:
         if not comp.contracts:
@@ -958,7 +1079,6 @@ class AadlEmitter:
         constants: Dict[str, Any] = {}
         assumptions: List[ContractClause] = []
         guarantees: List[ContractClause] = []
-        lemmas: List[ContractClause] = []
 
         for contract in sorted(comp.contracts, key=lambda c: c.owner_id):
             for k, v in sorted(contract.constants.items()):
@@ -969,22 +1089,82 @@ class AadlEmitter:
                 constants[k] = v
             assumptions.extend(contract.assumptions)
             guarantees.extend(contract.guarantees)
-            lemmas.extend(contract.lemmas)
 
         assumptions.sort(key=lambda c: c.clause_id)
         guarantees.sort(key=lambda c: c.clause_id)
-        lemmas.sort(key=lambda c: c.clause_id)
+        if not (constants or assumptions or guarantees):
+            return
 
         lines.append(f"{indent}annex agree {{**")
         for const_name in sorted(constants):
-            agree_type, agree_val = _format_scalar(constants[const_name])
+            agree_type, agree_val = self._format_constant(comp, const_name, constants[const_name])
             lines.append(f"{indent}  const {const_name} : {agree_type} = {agree_val};")
 
         for clause in assumptions:
             self._emit_clause("assume", clause, lines, f"{indent}  ")
         for clause in guarantees:
             self._emit_clause("guarantee", clause, lines, f"{indent}  ")
-        for clause in lemmas:
+        lines.append(f"{indent}**}};")
+
+    @staticmethod
+    def _format_constant(comp: Component, name: str, value: Any) -> Tuple[str, str]:
+        if isinstance(value, str):
+            raise TypeError(
+                f"Component '{comp.name}': AGREE has no string type, so constant '{name}' "
+                "cannot be emitted."
+            )
+        return _format_scalar(value)
+
+    def _emit_lemmas(self, sys_obj: System, lines: List[str], indent: str = "    ") -> None:
+        """
+        Emit lemmas in the system implementation, the only place AGREE accepts them.
+        Subcomponent lemmas are rewritten in terms of the subcomponent, so AGREE checks
+        that they follow from the subcomponent guarantees.
+        """
+        constants: Dict[str, Tuple[str, str]] = {}
+        clauses: List[ContractClause] = [k for c in sys_obj.contracts for k in c.lemmas]
+
+        for sub in sys_obj.subcomponents:
+            if isinstance(sub, System):
+                continue  # Emitted in its own implementation.
+            owner = _sanitize_ident(sub.name)
+            ports = {_sanitize_ident(p.name) for p in sub.ports}
+            for contract in sub.contracts:
+                for lemma in contract.lemmas:
+
+                    def qualify(match: "re.Match[str]") -> str:
+                        word = match.group(0)
+                        if word in ports:
+                            return f"{owner}.{word}"
+                        if word in contract.constants:
+                            name = f"{owner}_{word}"
+                            constants[name] = self._format_constant(
+                                sub, word, contract.constants[word]
+                            )
+                            return name
+                        return word
+
+                    text = re.sub(
+                        r"(?<![\w.:])[A-Za-z]\w*(?!\w|::)", qualify, _render_expression(lemma.expression)
+                    )
+                    clauses.append(
+                        ContractClause(
+                            lemma.clause_id, lemma.kind, lemma.description, text, lemma.traces_to
+                        )
+                    )
+
+        if not clauses:
+            return
+        taken = {_sanitize_ident(c.name).lower() for c in (*sys_obj.subcomponents, *sys_obj.connections)}
+        clash = sorted(n for n in constants if n.lower() in taken)
+        if clash:
+            raise ValueError(f"System '{sys_obj.name}': lemma constants clash with names: {clash}.")
+
+        lines.append(f"{indent}annex agree {{**")
+        for name in sorted(constants):
+            agree_type, agree_val = constants[name]
+            lines.append(f"{indent}  const {name} : {agree_type} = {agree_val};")
+        for clause in sorted(clauses, key=lambda c: c.clause_id):
             self._emit_clause("lemma", clause, lines, f"{indent}  ")
         lines.append(f"{indent}**}};")
 
@@ -1041,15 +1221,32 @@ class AadlEmitter:
         )
         lines.append(f"  process {type_name}")
         self._emit_ports(proc.ports, lines)
-        lines.append("    properties")
-        lines.append(f"      Period => {_format_scalar(proc.period_ms)[1]} ms;")
-        lines.append(f"      Deadline => {_format_scalar(proc.deadline_ms)[1]} ms;")
-        wcet_txt = _format_scalar(proc.wcet_ms)[1]
-        lines.append(f"      Compute_Execution_Time => {wcet_txt} ms .. {wcet_txt} ms;")
         if self.emit_custom_properties:
+            lines.append("    properties")
             lines.append(f"      Custom_Props::DAL => \"{proc.dal_level.name}\";")
         self._emit_agree_annex(proc, lines)
         lines.extend([f"  end {type_name};", ""])
+
+        # Execution time only applies to threads, so each process holds one periodic thread.
+        thread_name = f"{_sanitize_ident(proc.name)}_Thread"
+        wcet = _format_time(proc.wcet_ms)
+        lines.extend(
+            [
+                f"  thread {thread_name}",
+                "    properties",
+                "      Dispatch_Protocol => Periodic;",
+                f"      Period => {_format_time(proc.period_ms)};",
+                f"      Deadline => {_format_time(proc.deadline_ms)};",
+                f"      Compute_Execution_Time => {wcet} .. {wcet};",
+                f"  end {thread_name};",
+                "",
+                f"  process implementation {type_name}.impl",
+                "    subcomponents",
+                f"      worker: thread {thread_name};",
+                f"  end {type_name}.impl;",
+                "",
+            ]
+        )
 
     def _emit_system(
         self,
@@ -1084,7 +1281,7 @@ class AadlEmitter:
                 elif isinstance(sub, Device):
                     lines.append(f"      {s_id}: device {s_id}_Dev;")
                 elif isinstance(sub, Process):
-                    lines.append(f"      {s_id}: process {s_id}_Process;")
+                    lines.append(f"      {s_id}: process {s_id}_Process.impl;")
                 elif isinstance(sub, System):
                     lines.append(f"      {s_id}: system {s_id}_Sys.impl;")
 
@@ -1117,6 +1314,7 @@ class AadlEmitter:
                         f"      Actual_Connection_Binding => (reference ({tgt_id})) applies to {src_id};"
                     )
 
+        self._emit_lemmas(sys_obj, lines)
         lines.extend([f"  end {type_name}.impl;", ""])
 
     def _resolve_port_ref(
