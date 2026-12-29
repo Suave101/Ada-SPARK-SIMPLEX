@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -828,6 +829,7 @@ class AadlEmitter:
 
     def emit(self, system: System) -> str:
         """Render a self-contained deterministic .aadl package for the root System."""
+        system = self._with_bound_hardware(system)
         pkg_name = f"{_sanitize_ident(system.name)}_Pkg"
         port_owner_map = self._index_ports(system)
         self._check_case_insensitive_collisions(system)
@@ -858,6 +860,87 @@ class AadlEmitter:
         aadl_text = self.emit(system)
         target.write_bytes(aadl_text.encode("utf-8"))
         return [target]
+
+    def _with_bound_hardware(self, root: System) -> System:
+        """
+        Return a copy of the System tree in which every binding target is declared.
+        A Processor or Bus that is bound but declared nowhere is added to the System
+        that binds it. The caller's objects are not modified.
+        """
+        declared: Set[int] = set()
+
+        def index(sys_obj: System) -> None:
+            declared.update(id(b) for b in sys_obj.buses)
+            for sub in sys_obj.subcomponents:
+                declared.add(id(sub))
+                if isinstance(sub, System):
+                    index(sub)
+
+        index(root)
+        added_by: Dict[int, str] = {}
+
+        def clone(sys_obj: System) -> System:
+            result = copy.copy(sys_obj)
+            result.subcomponents = [
+                clone(s) if isinstance(s, System) else s for s in sys_obj.subcomponents
+            ]
+            result.buses = list(sys_obj.buses)
+            for binding in sys_obj.bindings:
+                target = binding.target
+                if id(target) in declared or added_by.get(id(target)) == sys_obj.name:
+                    continue
+                if id(target) in added_by:
+                    raise ValueError(
+                        f"'{target.name}' is bound in both '{added_by[id(target)]}' and "
+                        f"'{sys_obj.name}' but declared in neither; add it to one System."
+                    )
+                names = {_sanitize_ident(c.name).lower() for c in (*result.subcomponents, *result.buses)}
+                if _sanitize_ident(target.name).lower() in names:
+                    raise ValueError(
+                        f"System '{sys_obj.name}' binds to a '{target.name}' that is a different "
+                        "object from the component it declares under that name."
+                    )
+                added_by[id(target)] = sys_obj.name
+                if isinstance(target, Bus):
+                    result.buses.append(target)
+                else:
+                    result.subcomponents.append(target)
+            return result
+
+        return clone(root)
+
+    def _reference_path(self, sys_obj: System, element: Any) -> str:
+        """Return the dotted path to an element, relative to the System being emitted."""
+
+        def find(current: System) -> Optional[List[str]]:
+            for item in (*current.subcomponents, *current.buses, *current.connections):
+                if item is element:
+                    return [_sanitize_ident(item.name)]
+            for sub in current.subcomponents:
+                if isinstance(sub, System):
+                    tail = find(sub)
+                    if tail is not None:
+                        return [_sanitize_ident(sub.name), *tail]
+            return None
+
+        path = find(sys_obj)
+        if path is None:
+            raise ValueError(
+                f"System '{sys_obj.name}': binding refers to '{element.name}', which is not inside "
+                "this System. Declare the binding on a System that contains both ends."
+            )
+        return ".".join(path)
+
+    @staticmethod
+    def _local_ports(sys_obj: System) -> Dict[int, Tuple[Optional[str], str]]:
+        """Map the ports a System's connections may use: its own and its direct children's."""
+        index: Dict[int, Tuple[Optional[str], str]] = {}
+        for child in (*sys_obj.buses, *sys_obj.subcomponents):
+            for port in child.ports:
+                index[id(port)] = (_sanitize_ident(child.name), _sanitize_ident(port.name))
+        for port in sys_obj.ports:
+            index[id(port)] = (None, _sanitize_ident(port.name))
+        return index
 
     def _index_ports(self, root: System) -> Dict[int, Tuple[Optional[str], str]]:
         """Map id(Port) -> (owning_component_name_or_None_for_root, sanitized_port_name)."""
@@ -1059,6 +1142,7 @@ class AadlEmitter:
     ) -> None:
         base_name = _sanitize_ident(sys_obj.name)
         type_name = f"{base_name}_Sys"
+        port_owner_map = self._local_ports(sys_obj)
 
         lines.append(
             f"  -- dal: {sys_obj.dal_level.name} | is_verified: {sys_obj.is_verified}"
@@ -1106,8 +1190,8 @@ class AadlEmitter:
                 ),
             )
             for b in ordered_bindings:
-                src_id = _sanitize_ident(b.source.name)
-                tgt_id = _sanitize_ident(b.target.name)
+                src_id = self._reference_path(sys_obj, b.source)
+                tgt_id = self._reference_path(sys_obj, b.target)
                 if isinstance(b.source, Process) and isinstance(b.target, Processor):
                     lines.append(
                         f"      Actual_Processor_Binding => (reference ({tgt_id})) applies to {src_id};"
@@ -1128,8 +1212,8 @@ class AadlEmitter:
         entry = port_owner_map.get(id(port))
         if entry is None:
             raise ValueError(
-                f"Connection '{conn_name}': port '{port.name}' does not belong to any "
-                "component or bus in the System graph."
+                f"Connection '{conn_name}': port '{port.name}' does not belong to "
+                "the System being emitted or to one of its direct subcomponents or buses."
             )
         owner, p_name = entry
         return f"{owner}.{p_name}" if owner else p_name
