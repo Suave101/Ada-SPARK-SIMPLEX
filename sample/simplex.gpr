@@ -1,8 +1,14 @@
+with "../config/simplex_config.gpr";
+
 project Simplex is
 
    for Source_Dirs use ("./");
    for Object_Dir  use "obj";
    for Exec_Dir    use "bin";
    for Main        use ("simplex.adb");
+
+   package Compiler is
+      for Default_Switches ("Ada") use Simplex_Config.Ada_Compiler_Switches;
+   end Compiler;
 
 end Simplex;
