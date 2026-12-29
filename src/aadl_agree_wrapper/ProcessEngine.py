@@ -292,8 +292,12 @@ class SimplexArchetype(ArchetypeTemplate):
             sig_key = _sanitize_ident(signal).upper()
             min_const = f"{sig_key}_MIN"
             max_const = f"{sig_key}_MAX"
-            constants[min_const] = float(low)
-            constants[max_const] = float(high)
+            for const_name, bound in ((min_const, low), (max_const, high)):
+                if const_name in constants:
+                    raise ValueError(
+                        f"Envelope signal '{signal}': constant name collision on '{const_name}'."
+                    )
+                constants[const_name] = float(bound)
             in_envelope_terms.append(
                 f"(state_in.{_sanitize_ident(signal)} >= {min_const} and "
                 f"state_in.{_sanitize_ident(signal)} <= {max_const})"
