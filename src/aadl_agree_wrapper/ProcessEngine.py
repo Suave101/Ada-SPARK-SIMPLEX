@@ -1335,7 +1335,8 @@ class AgreeRunner:
         extra_args: Tuple[str, ...] = (),
         require_clause_coverage: bool = True,
     ) -> None:
-        self.osate_executable = Path(osate_executable)
+        # Absolute because the tool runs with cwd=staging_dir; symlinks are kept.
+        self.osate_executable = Path(osate_executable).absolute()
         self.java_home = Path(java_home) if java_home else None
         self.safe_path = safe_path
         self.timeout_sec = timeout_sec
@@ -1504,9 +1505,12 @@ class AgreeRunner:
                 except OSError as exc:
                     error_msg = f"Failed to execute OSATE/AGREE: {exc}"
 
+            # The temp root differs on every run; hash a placeholder instead.
+            hashed_cmd = [arg.replace(str(root_path), "<AGREE_ROOT>") for arg in cmd]
+
             artifact_hashes = self._finalize_hashes(
                 aadl_hashes=aadl_hashes,
-                cmd=cmd,
+                cmd=hashed_cmd,
                 env=env,
                 raw_stdout=raw_stdout,
                 raw_stderr=raw_stderr,
@@ -1515,7 +1519,14 @@ class AgreeRunner:
             stdout_text = raw_stdout.decode("utf-8", errors="replace")
             stderr_text = raw_stderr.decode("utf-8", errors="replace")
 
-            proved, failed, counterexamples = self.output_parser(stdout_text)
+            proved: List[str] = []
+            failed: List[str] = []
+            counterexamples: List[Dict[str, Any]] = []
+            try:
+                proved, failed, counterexamples = self.output_parser(stdout_text)
+            except Exception as exc:
+                if error_msg is None and return_code == 0:
+                    error_msg = f"AGREE output parser failed: {type(exc).__name__}: {exc}"
 
             if error_msg is None and return_code != 0:
                 error_msg = f"OSATE/AGREE exited with non-zero status {return_code}."
