@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ import tempfile
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TypeVar, Union
 
@@ -45,6 +47,34 @@ def _sanitize_ident(raw: str) -> str:
     return cleaned
 
 
+def _require_finite(label: str, *values: Optional[float]) -> None:
+    """Reject NaN and infinity, which compare unpredictably and have no AADL literal."""
+    for value in values:
+        if value is not None and not math.isfinite(value):
+            raise ValueError(f"{label} must be a finite number (got {value}).")
+
+
+def _check_processor_allocation(allocations: List[Tuple[Processor, DAL, float, str]]) -> None:
+    """
+    Check (processor, software DAL, utilisation, software name) entries: a processor must
+    be at least as critical as its software, and must not be loaded past 100%.
+    This is a necessary condition only, not a schedulability analysis.
+    """
+    load: Dict[int, float] = {}
+    for processor, dal, utilisation, name in allocations:
+        if processor.dal_level < dal:
+            raise ValueError(
+                f"'{name}' is DAL {dal.name} but processor '{processor.name}' is only "
+                f"DAL {processor.dal_level.name}."
+            )
+        load[id(processor)] = load.get(id(processor), 0.0) + utilisation
+        if load[id(processor)] > 1.0 + 1e-9:
+            raise ValueError(
+                f"Processor '{processor.name}' is overloaded: adding '{name}' brings "
+                f"utilisation to {load[id(processor)]:.0%}."
+            )
+
+
 def _format_scalar(value: Any) -> Tuple[str, str]:
     """Return (agree_type, agree_literal) for a constant value."""
     # Check bool before int because bool is a subclass of int in Python.
@@ -53,9 +83,10 @@ def _format_scalar(value: Any) -> Tuple[str, str]:
     if isinstance(value, int):
         return "int", str(value)
     if isinstance(value, float):
-        normalized = 0.0 if value == 0.0 else value
-        text = repr(normalized)
-        if "." not in text and "e" not in text and "E" not in text:
+        _require_finite("AGREE constant", value)
+        # Plain decimal notation: AADL has no literal such as 1e-07.
+        text = format(Decimal(repr(0.0 if value == 0.0 else value)), "f")
+        if "." not in text:
             text = f"{text}.0"
         return "real", text
     if isinstance(value, str):
@@ -107,7 +138,12 @@ class TimingSpec:
     deadline_ms: float
     wcet_ms: float
 
+    @property
+    def utilisation(self) -> float:
+        return self.wcet_ms / self.period_ms
+
     def __post_init__(self) -> None:
+        _require_finite("TimingSpec value", self.period_ms, self.deadline_ms, self.wcet_ms)
         if not (0 < self.wcet_ms <= self.deadline_ms <= self.period_ms):
             raise ValueError(
                 f"Invalid TimingSpec: expected 0 < wcet ({self.wcet_ms}) "
@@ -128,6 +164,7 @@ class FeedSpec:
             raise ValueError("FeedSpec.name cannot be empty.")
         if not self.data_type or not self.data_type.strip():
             raise ValueError("FeedSpec.data_type cannot be empty.")
+        _require_finite(f"FeedSpec '{self.name}' bound", self.bound_min, self.bound_max)
         if (
             self.bound_min is not None
             and self.bound_max is not None
@@ -228,7 +265,9 @@ class SimplexArchetype(ArchetypeTemplate):
         super().__init__(name, traces_to=traces_to, id_prefix=id_prefix)
         if not envelope_bounds:
             raise ValueError("SimplexArchetype requires at least one envelope bound.")
+        _require_finite("command_delta_max", command_delta_max)
         for signal, (low, high) in envelope_bounds.items():
+            _require_finite(f"Envelope bound '{signal}'", low, high)
             if low > high:
                 raise ValueError(
                     f"Envelope bound '{signal}': min ({low}) cannot exceed max ({high})."
@@ -249,6 +288,18 @@ class SimplexArchetype(ArchetypeTemplate):
                 raise ValueError(
                     f"Advanced processor '{advanced_processor.name}' cannot own actuators."
                 )
+        _check_processor_allocation(
+            [
+                (
+                    advanced_processor,
+                    advanced_dal,
+                    (advanced_timing or timing).utilisation,
+                    f"{self.name}_AdvCtrl",
+                ),
+                (safety_processor, safety_dal, timing.utilisation, f"{self.name}_SafeCtrl"),
+                (safety_processor, safety_dal, timing.utilisation, f"{self.name}_Gatekeeper"),
+            ]
+        )
 
         self.state_type = state_type
         self.command_type = command_type
@@ -462,6 +513,7 @@ class ComMonArchetype(ArchetypeTemplate):
         id_prefix: Optional[str] = None,
     ) -> None:
         super().__init__(name, traces_to=traces_to, id_prefix=id_prefix)
+        _require_finite("COM-MON limit", max_abs_cmd, max_disagreement)
         if max_abs_cmd <= 0:
             raise ValueError("max_abs_cmd must be > 0.")
         if max_disagreement < 0:
@@ -470,6 +522,12 @@ class ComMonArchetype(ArchetypeTemplate):
             raise ValueError(
                 f"COM-MON '{name}' requires distinct processors for command and monitor channels."
             )
+        _check_processor_allocation(
+            [
+                (command_processor, dal_level, command_timing.utilisation, f"{self.name}_Command"),
+                (monitor_processor, dal_level, monitor_timing.utilisation, f"{self.name}_Monitor"),
+            ]
+        )
 
         self.state_type = state_type
         self.command_type = command_type
@@ -639,8 +697,18 @@ class TmrVoterArchetype(ArchetypeTemplate):
             raise ValueError(
                 f"TMR '{name}' requires 3 distinct channel processors to avoid common-mode faults."
             )
+        _require_finite("max_skew", max_skew)
         if max_skew < 0:
             raise ValueError("max_skew must be >= 0.")
+        _check_processor_allocation(
+            [
+                *(
+                    (proc, dal_level, channel_timing.utilisation, f"{self.name}_Ch{idx}")
+                    for idx, proc in enumerate(channel_processors, start=1)
+                ),
+                (voter_processor, dal_level, voter_timing.utilisation, f"{self.name}_Voter"),
+            ]
+        )
 
         self.feeds = list(feeds)
         self.output_type = output_type
@@ -674,15 +742,20 @@ class TmrVoterArchetype(ArchetypeTemplate):
 
             ch_constants: Dict[str, Any] = {}
             ch_guarantees: List[ContractClause] = []
-            if feed.bound_min is not None and feed.bound_max is not None:
+            range_terms: List[str] = []
+            if feed.bound_min is not None:
                 ch_constants["SAMPLE_MIN"] = float(feed.bound_min)
+                range_terms.append("sample_out >= SAMPLE_MIN")
+            if feed.bound_max is not None:
                 ch_constants["SAMPLE_MAX"] = float(feed.bound_max)
+                range_terms.append("sample_out <= SAMPLE_MAX")
+            if range_terms:
                 ch_guarantees.append(
                     ContractClause(
                         clause_id=f"G-{self.id_prefix}-CH{idx}-01",
                         kind=ClauseKind.GUARANTEE,
                         description=f"Channel {idx} ({feed.name}) sample stays within physical range.",
-                        expression="(sample_out >= SAMPLE_MIN and sample_out <= SAMPLE_MAX)",
+                        expression=f"({' and '.join(range_terms)})",
                         traces_to=list(self.traces_to),
                     )
                 )
@@ -840,6 +913,8 @@ class AadlEmitter:
             "",
         ]
 
+        self._check_bindings(system)
+
         # Emit declarations for all non-root components in canonical order.
         emitted_ids: Set[int] = set()
         self._collect_and_emit_subcomponents(system, lines, emitted_ids, port_owner_map)
@@ -903,6 +978,26 @@ class AadlEmitter:
                     walk(sub)
 
         walk(root)
+
+    @staticmethod
+    def _check_bindings(system: System) -> None:
+        """Check DAL and total load for every process binding, across all archetypes."""
+        allocations: List[Tuple[Processor, DAL, float, str]] = []
+        seen: Set[Tuple[int, int]] = set()
+
+        def collect(sys_obj: System) -> None:
+            for b in sys_obj.bindings:
+                key = (id(b.source), id(b.target))
+                if isinstance(b.source, Process) and isinstance(b.target, Processor) and key not in seen:
+                    seen.add(key)
+                    load = b.source.wcet_ms / b.source.period_ms
+                    allocations.append((b.target, b.source.dal_level, load, b.source.name))
+            for sub in sys_obj.subcomponents:
+                if isinstance(sub, System):
+                    collect(sub)
+
+        collect(system)
+        _check_processor_allocation(allocations)
 
     def _collect_and_emit_subcomponents(
         self,
