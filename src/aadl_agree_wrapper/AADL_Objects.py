@@ -74,18 +74,39 @@ class Port:
     data_type: str
 
 
+class ConnectionLevel(Enum):
+    """Where a connection runs relative to the System that owns it."""
+    PEER = "peer"  # Between two subcomponents: OUT -> IN.
+    DOWN = "down"  # From the System's own input to a subcomponent: IN -> IN.
+    UP = "up"      # From a subcomponent to the System's own output: OUT -> OUT.
+
+
 @dataclass
 class Connection:
     name: str
     source: Port
     destination: Port
+    level: ConnectionLevel = ConnectionLevel.PEER
 
     def __post_init__(self):
-        if self.source.direction == PortDirection.IN:
+        # A System's input is a source for what is inside it, and its output a destination.
+        if self.level == ConnectionLevel.DOWN:
+            if self.source.direction == PortDirection.OUT:
+                raise ValueError(
+                    f"Connection '{self.name}': system port '{self.source.name}' cannot be OUT "
+                    "when connecting down."
+                )
+        elif self.source.direction == PortDirection.IN:
             raise ValueError(
                 f"Connection '{self.name}': source port '{self.source.name}' cannot be IN."
             )
-        if self.destination.direction == PortDirection.OUT:
+        if self.level == ConnectionLevel.UP:
+            if self.destination.direction == PortDirection.IN:
+                raise ValueError(
+                    f"Connection '{self.name}': system port '{self.destination.name}' cannot be IN "
+                    "when connecting up."
+                )
+        elif self.destination.direction == PortDirection.OUT:
             raise ValueError(
                 f"Connection '{self.name}': destination port '{self.destination.name}' cannot be OUT."
             )
@@ -229,3 +250,19 @@ class System(Component):
         self.connections: List[Connection] = connections if connections is not None else []
         self.buses: List[Bus] = buses if buses is not None else []
         self.bindings: List[Binding] = bindings if bindings is not None else []
+
+    def check_connection_levels(self) -> None:
+        """Check that DOWN and UP connections join this System's ports to a subcomponent."""
+        own = {id(p) for p in self.ports}
+        inner = {id(p) for sub in self.subcomponents for p in sub.ports}
+        for conn in self.connections:
+            if conn.level == ConnectionLevel.PEER:
+                continue
+            outer_end, inner_end = conn.source, conn.destination
+            if conn.level == ConnectionLevel.UP:
+                outer_end, inner_end = inner_end, outer_end
+            if id(outer_end) not in own or id(inner_end) not in inner:
+                raise ValueError(
+                    f"Connection '{conn.name}': a '{conn.level.value}' connection must join a port "
+                    f"of System '{self.name}' to a port of one of its subcomponents."
+                )

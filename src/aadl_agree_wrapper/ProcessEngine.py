@@ -1088,6 +1088,7 @@ class AadlEmitter:
                 elif isinstance(sub, System):
                     lines.append(f"      {s_id}: system {s_id}_Sys.impl;")
 
+        sys_obj.check_connection_levels()
         if sys_obj.connections:
             lines.append("    connections")
             for conn in sorted(sys_obj.connections, key=lambda c: c.name):
