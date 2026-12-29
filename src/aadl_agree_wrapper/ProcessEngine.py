@@ -322,8 +322,10 @@ class SimplexArchetype(ArchetypeTemplate):
                 ContractClause(
                     clause_id=f"A-{self.id_prefix}-SAFE-01",
                     kind=ClauseKind.ASSUME,
-                    description="Certified safety controller receives valid state feed.",
-                    expression=in_envelope_expr,
+                    # The gatekeeper falls back to this controller outside the envelope,
+                    # so its guarantee must not depend on the state being inside it.
+                    description="State input is provided each period; the state may be outside the envelope.",
+                    expression="true",
                     traces_to=list(self.traces_to),
                 )
             ],
