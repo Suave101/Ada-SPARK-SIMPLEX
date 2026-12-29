@@ -16,6 +16,9 @@ ada-spark-simplex = "ada_spark_simplex:main"
 requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
 
+[tool.uv.build-backend]
+module-name = ["ada_spark_simplex", "aadl_agree_wrapper"]
+
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
