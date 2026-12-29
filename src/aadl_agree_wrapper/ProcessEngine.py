@@ -1453,6 +1453,20 @@ class AgreeRunner:
                 error_message="No .aadl input files supplied.",
             )
 
+        # Inputs are staged by basename, so a collision would silently drop a file.
+        seen_names: Dict[str, Path] = {}
+        for src in sorted_sources:
+            first = seen_names.setdefault(src.name.casefold(), src)
+            if first is not src:
+                return CompositionalProofResult(
+                    passed=False,
+                    expected_clauses=expected,
+                    error_message=(
+                        "Duplicate .aadl basenames (case-insensitive): "
+                        f"'{first}' and '{src}'."
+                    ),
+                )
+
         with tempfile.TemporaryDirectory(prefix="agree_gate_") as root_tmp:
             root_path = Path(root_tmp)
             staging_dir = root_path / "inputs"
