@@ -158,7 +158,6 @@ class ArchetypeBundle:
                 raise ValueError(
                     f"Component name collision in System '{system.name}': '{comp.name}'."
                 )
-            system.subcomponents.append(comp)
             existing_comp_names.add(comp.name)
 
         existing_conn_names = {c.name for c in system.connections}
@@ -167,9 +166,11 @@ class ArchetypeBundle:
                 raise ValueError(
                     f"Connection name collision in System '{system.name}': '{conn.name}'."
                 )
-            system.connections.append(conn)
             existing_conn_names.add(conn.name)
 
+        # All names are free: only now change the system.
+        system.subcomponents.extend(self.components)
+        system.connections.extend(self.connections)
         system.bindings.extend(self.bindings)
         return system
 
