@@ -1416,8 +1416,34 @@ class AgreeRunner:
         hashes["manifest"] = _sha256_bytes(manifest_payload.encode("utf-8"))
         return hashes
 
+    @staticmethod
+    def _check_unique_clause_ids(system: System) -> None:
+        """Reject clause IDs used twice, since one proof result would then cover both."""
+        owners: Dict[str, str] = {}
+        visited: Set[int] = set()
+
+        def walk(comp: Component) -> None:
+            if id(comp) in visited:
+                return
+            visited.add(id(comp))
+            for contract in comp.contracts:
+                for clause in contract.all_clauses:
+                    if clause.clause_id in owners:
+                        raise ValueError(
+                            f"Duplicate clause_id '{clause.clause_id}' in System '{system.name}': "
+                            f"used by '{owners[clause.clause_id]}' and '{comp.name}'. "
+                            "Give each archetype instance its own id_prefix."
+                        )
+                    owners[clause.clause_id] = comp.name
+            if isinstance(comp, System):
+                for sub in comp.subcomponents:
+                    walk(sub)
+
+        walk(system)
+
     def _collect_expected_clauses(self, system: System) -> List[str]:
         """Collect guarantee and lemma IDs on the root System and verified subcomponents."""
+        self._check_unique_clause_ids(system)
         ids: Set[str] = set()
         visited: Set[int] = set()
 
