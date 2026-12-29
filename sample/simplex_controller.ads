@@ -21,6 +21,12 @@ package Simplex_Controller with SPARK_Mode is
       Output_Cmd  : out Command_Type;
       Active_Mode : out Controller_Mode)
      with
-       Post => (Current + Output_Cmd) in Safe_State;
+       Post =>
+         (Current + Output_Cmd) in Safe_State
+         and then
+           (if (Current + Complex_Cmd) in Safe_State
+            then Output_Cmd = Complex_Cmd and Active_Mode = Complex
+            else Output_Cmd = Baseline_Control (Current)
+              and Active_Mode = Baseline);
 
 end Simplex_Controller;
